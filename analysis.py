@@ -1,6 +1,7 @@
 """Small, reproducible PCA / factor / clustering study for SML2010.
 
-Uses NumPy plus the Python standard library. Run from this folder:
+Uses scikit-learn estimators for PCA, factor analysis, K-means and silhouette
+scoring. Run from this folder:
     python analysis.py
 """
 from __future__ import annotations
@@ -12,6 +13,10 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+from sklearn.cluster import KMeans
+from sklearn.decomposition import FactorAnalysis, PCA
+from sklearn.metrics import silhouette_score as sklearn_silhouette_score
+from sklearn.preprocessing import StandardScaler
 
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
@@ -103,28 +108,19 @@ def select_matrix(names: list[str], values: np.ndarray, columns: list[str]) -> n
 
 
 def standardize_fit(x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    mean = x.mean(axis=0)
-    scale = x.std(axis=0, ddof=0)
-    scale[scale < 1e-12] = 1.0
-    return (x - mean) / scale, mean, scale
+    scaler = StandardScaler().fit(x)
+    return scaler.transform(x), scaler.mean_, scaler.scale_
 
 
 def pca_fit(x: np.ndarray) -> dict:
     z, mean, scale = standardize_fit(x)
-    _, singular, vt = np.linalg.svd(z, full_matrices=False)
-    eigen = singular**2 / (len(z) - 1)
-    explained = eigen / eigen.sum()
-    loadings = vt.T * np.sqrt(eigen)[None, :]
-    scores = z @ vt.T
-    # Fix the arbitrary sign so plots and reruns are easy to compare.
-    for j in range(loadings.shape[1]):
-        i = int(np.argmax(np.abs(loadings[:, j])))
-        if loadings[i, j] < 0:
-            loadings[:, j] *= -1
-            scores[:, j] *= -1
-            vt[j, :] *= -1
-    return {"mean": mean, "scale": scale, "vectors": vt.T, "loadings": loadings,
-            "scores": scores, "eigenvalues": eigen, "explained": explained}
+    estimator = PCA(svd_solver="full").fit(z)
+    vectors = estimator.components_.T
+    eigen = estimator.explained_variance_
+    loadings = vectors * np.sqrt(eigen)[None, :]
+    return {"mean": mean, "scale": scale, "vectors": vectors, "loadings": loadings,
+            "scores": estimator.transform(z), "eigenvalues": eigen,
+            "explained": estimator.explained_variance_ratio_, "estimator": estimator}
 
 
 def reconstruct(x: np.ndarray, model: dict, k: int) -> np.ndarray:
@@ -154,40 +150,24 @@ def varimax(loadings: np.ndarray, gamma: float = 1.0, q: int = 100, tol: float =
 def principal_axis_fa(x: np.ndarray, n_factors: int) -> dict:
     z, mean, scale = standardize_fit(x)
     corr = np.corrcoef(z, rowvar=False)
-    inv = np.linalg.pinv(corr)
-    communalities = np.clip(1 - 1 / np.diag(inv), 0.05, 0.99)
-    raw = None
-    for _ in range(500):
-        reduced = corr.copy()
-        np.fill_diagonal(reduced, communalities)
-        eigenvalues, eigenvectors = np.linalg.eigh(reduced)
-        order = np.argsort(eigenvalues)[::-1][:n_factors]
-        raw = eigenvectors[:, order] * np.sqrt(np.maximum(eigenvalues[order], 1e-8))[None, :]
-        updated = np.clip(np.sum(raw**2, axis=1), 0.01, 0.995)
-        if np.max(np.abs(updated - communalities)) < 1e-7:
-            communalities = updated
-            break
-        communalities = updated
-    assert raw is not None
-    # Avoid Heywood cases (communalities above 1) in a small principal-axis solution.
-    raw_communalities = np.sum(raw**2, axis=1)
-    for i, value in enumerate(raw_communalities):
-        if value > 0.995:
-            raw[i] *= np.sqrt(0.995 / value)
+    estimator = FactorAnalysis(n_components=n_factors, svd_method="lapack",
+                               random_state=SEED, max_iter=1000, tol=1e-3).fit(z)
+    raw = estimator.components_.T
     communalities = np.sum(raw**2, axis=1)
     rotated, rotation = varimax(raw)
     return {"mean": mean, "scale": scale, "loadings": rotated, "unrotated": raw,
-            "communalities": communalities, "rotation": rotation, "correlation": corr}
+            "communalities": communalities, "rotation": rotation, "correlation": corr,
+            "estimator": estimator}
 
 
 def parallel_analysis(x: np.ndarray, simulations: int = 100) -> dict:
     z, _, _ = standardize_fit(x)
-    observed = np.linalg.eigvalsh(np.corrcoef(z, rowvar=False))[::-1]
+    observed = PCA(svd_solver="full").fit(z).explained_variance_
     rng = np.random.default_rng(SEED + 11)
     random_eigen = []
     for _ in range(simulations):
         noise = rng.standard_normal(z.shape)
-        random_eigen.append(np.linalg.eigvalsh(np.corrcoef(noise, rowvar=False))[::-1])
+        random_eigen.append(PCA(svd_solver="full").fit(noise).explained_variance_)
     cutoff = np.quantile(np.asarray(random_eigen), 0.95, axis=0)
     factors = int(np.sum(observed > cutoff))
     factors = max(1, min(factors, min(5, x.shape[1])))
@@ -195,43 +175,15 @@ def parallel_analysis(x: np.ndarray, simulations: int = 100) -> dict:
 
 
 def kmeans(x: np.ndarray, k: int, seed: int, n_init: int = 8, max_iter: int = 100) -> tuple[np.ndarray, np.ndarray, float]:
-    best = None
-    rng = np.random.default_rng(seed)
-    for _ in range(n_init):
-        centers = x[rng.choice(len(x), k, replace=False)].copy()
-        labels = np.zeros(len(x), dtype=int)
-        for _ in range(max_iter):
-            distances = np.sum((x[:, None, :] - centers[None, :, :]) ** 2, axis=2)
-            new_labels = np.argmin(distances, axis=1)
-            new_centers = np.vstack([
-                x[new_labels == j].mean(axis=0) if np.any(new_labels == j) else x[rng.integers(len(x))]
-                for j in range(k)
-            ])
-            if np.array_equal(new_labels, labels) and np.allclose(new_centers, centers):
-                centers = new_centers
-                labels = new_labels
-                break
-            labels, centers = new_labels, new_centers
-        inertia = float(np.sum((x - centers[labels]) ** 2))
-        if best is None or inertia < best[2]:
-            best = (labels.copy(), centers.copy(), inertia)
-    assert best is not None
-    return best
+    estimator = KMeans(n_clusters=k, random_state=seed, n_init=n_init,
+                       max_iter=max_iter, algorithm="lloyd").fit(x)
+    return estimator.labels_, estimator.cluster_centers_, float(estimator.inertia_)
 
 
 def silhouette_score(x: np.ndarray, labels: np.ndarray) -> float:
-    unique = np.unique(labels)
-    if len(unique) < 2:
+    if len(np.unique(labels)) < 2:
         return float("nan")
-    distances = np.sqrt(np.maximum(np.sum(x*x, axis=1)[:, None] + np.sum(x*x, axis=1)[None, :] - 2*x@x.T, 0))
-    vals = []
-    for i in range(len(x)):
-        same = labels == labels[i]
-        same[i] = False
-        a = float(distances[i, same].mean()) if np.any(same) else 0.0
-        b = min(float(distances[i, labels == other].mean()) for other in unique if other != labels[i])
-        vals.append((b - a) / max(a, b, 1e-15))
-    return float(np.mean(vals))
+    return float(sklearn_silhouette_score(x, labels, metric="euclidean"))
 
 
 def write_csv(path: Path, rows: list[dict]) -> None:
